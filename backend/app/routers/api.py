@@ -69,6 +69,14 @@ class ReclaimIn(BaseModel):
     freed_mb: int = 512
 
 
+class VerifySourceIn(BaseModel):
+    source: str
+
+
+class ProjectionOverrideIn(BaseModel):
+    projection: str
+
+
 @router.get("/压感")
 def get_pressure():
     with db() as conn:
@@ -82,16 +90,10 @@ def get_pressure():
 def bump_up(body: PressureBumpIn):
     with db() as conn:
         nid = om.active_node_id(conn)
-        p = om.bump_pressure(conn, nid, abs(int(body.delta_mb)))
-        om.add_event(conn, nid, "加压", f"+{body.delta_mb}")
-        # open half-pressure if crossing trigger
-        rules = om.get_rules(conn)
-        if p.get("score", 0) >= float(rules.get("trigger_score", 85)):
-            conn.execute(
-                "INSERT INTO inflight(node_id, kind, target, state, score_at_start, at) VALUES (?,?,?,?,?,?)",
-                (nid, "升压", "自动", "进行中", p.get("score", 0), now()),
-            )
-        om.refresh_verify(conn, nid)
+        try:
+            p = om.bump_up(conn, nid, int(body.delta_mb))
+        except om.InflightOpenError as e:
+            raise HTTPException(409, str(e))
         return {"节点": nid, "压感": p}
 
 
@@ -99,9 +101,10 @@ def bump_up(body: PressureBumpIn):
 def bump_down(body: PressureBumpIn):
     with db() as conn:
         nid = om.active_node_id(conn)
-        p = om.bump_pressure(conn, nid, -abs(int(body.delta_mb)))
-        om.add_event(conn, nid, "降压", f"-{body.delta_mb}")
-        om.refresh_verify(conn, nid)
+        try:
+            p = om.bump_down(conn, nid, int(body.delta_mb))
+        except om.InflightOpenError as e:
+            raise HTTPException(409, str(e))
         return {"节点": nid, "压感": p}
 
 
@@ -127,41 +130,10 @@ def kill_list():
 def do_kill(body: KillIn):
     with db() as conn:
         nid = om.active_node_id(conn)
-        rules = om.get_rules(conn)
-        th = om.get_throttle(conn, nid)
-        p = om.get_pressure(conn, nid)
-        score = float(p.get("score") or 0)
-        proc = conn.execute(
-            "SELECT * FROM procs WHERE id=? AND node_id=?", (body.proc_id, nid)
-        ).fetchone()
-        if not proc:
-            raise HTTPException(404, "进程不存在")
-        name = proc["name"]
-        result = "成功"
-        if rules.get("frozen") == "是":
-            result = "失败:压规已冻结"
-        elif rules.get("allow_kill") != "是" or rules.get("throttle_only") == "是":
-            result = "失败:仅限流禁处决"
-        elif th.get("mode") == "开启" and rules.get("throttle_only") == "是":
-            result = "失败:限流档禁处决"
-        elif proc["alive"] != "是":
-            result = "失败:已死"
-        elif int(proc["id"]) in om.protected_ids(conn, nid):
-            result = "失败:受护"
-        else:
-            conn.execute(
-                "UPDATE procs SET alive='否' WHERE id=?", (body.proc_id,)
-            )
-            # free some pressure
-            om.bump_pressure(conn, nid, -int(proc["rss_mb"]))
-            score = float(om.get_pressure(conn, nid).get("score") or 0)
-        conn.execute(
-            "INSERT INTO kill_log(node_id, proc_id, proc_name, result, score_seen, at) VALUES (?,?,?,?,?,?)",
-            (nid, body.proc_id, name, result, score, now()),
-        )
-        om.add_event(conn, nid, "处决", f"{result}|{name}")
-        om.refresh_verify(conn, nid)
-        return {"结果": result, "进程": name, "压感分": score}
+        try:
+            return om.execute_kill(conn, nid, int(body.proc_id))
+        except om.NotFoundError as e:
+            raise HTTPException(404, str(e))
 
 
 @router.get("/限流")
@@ -346,12 +318,7 @@ def inflight_list():
 def inflight_open(body: InflightIn):
     with db() as conn:
         nid = om.active_node_id(conn)
-        p = om.get_pressure(conn, nid)
-        conn.execute(
-            "INSERT INTO inflight(node_id, kind, target, state, score_at_start, at) VALUES (?,?,?,?,?,?)",
-            (nid, body.kind, body.target, "进行中", float(p.get("score") or 0), now()),
-        )
-        om.add_event(conn, nid, "半压开", body.target)
+        om.open_inflight(conn, nid, body.kind, body.target)
         return {"结果": "成功"}
 
 
@@ -359,14 +326,10 @@ def inflight_open(body: InflightIn):
 def inflight_finish(body: InflightFinishIn):
     with db() as conn:
         nid = om.active_node_id(conn)
-        row = conn.execute(
-            "SELECT * FROM inflight WHERE id=? AND node_id=?", (body.id, nid)
-        ).fetchone()
-        if not row:
-            raise HTTPException(404, "半压行不存在")
-        state = "完成" if body.success else "失败"
-        conn.execute("UPDATE inflight SET state=? WHERE id=?", (state, body.id))
-        om.add_event(conn, nid, "半压收", f"{body.id}|{state}")
+        try:
+            state = om.finish_inflight(conn, nid, int(body.id), bool(body.success))
+        except om.NotFoundError as e:
+            raise HTTPException(404, str(e))
         return {"结果": state}
 
 
@@ -378,7 +341,49 @@ def verify_get():
         rows = conn.execute(
             "SELECT * FROM verify_proj WHERE node_id=? ORDER BY id", (nid,)
         ).fetchall()
-        return {"节点": nid, "投影": [row_dict(r) for r in rows], "压感": om.get_pressure(conn, nid)}
+        verdict = om.evaluate_verify(conn, nid)
+        receipt = om.latest_kill_receipt(conn, nid)
+        return {
+            "节点": nid,
+            "投影": [row_dict(r) for r in rows],
+            "压感": om.get_pressure(conn, nid),
+            "对拍": verdict,
+            "壬回执": receipt,
+            "半压在途": om.has_inflight(conn, nid),
+        }
+
+
+@router.post("/对读/听法")
+def verify_set_source(body: VerifySourceIn):
+    with db() as conn:
+        try:
+            setting = om.set_setting(conn, body.source)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        nid = om.active_node_id(conn)
+        om.refresh_verify(conn, nid)
+        return {"节点": nid, "设置": setting, "对拍": om.evaluate_verify(conn, nid)}
+
+
+@router.post("/对读/投影/强写")
+def verify_override(body: ProjectionOverrideIn):
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        try:
+            om.set_override(conn, nid, body.projection)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        om.refresh_verify(conn, nid)
+        return {"节点": nid, "强写": om.get_override(conn, nid), "对拍": om.evaluate_verify(conn, nid)}
+
+
+@router.post("/对读/投影/清除")
+def verify_override_clear():
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        om.clear_override(conn, nid)
+        om.refresh_verify(conn, nid)
+        return {"节点": nid, "对拍": om.evaluate_verify(conn, nid)}
 
 
 @router.get("/急释")

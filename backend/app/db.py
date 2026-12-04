@@ -126,5 +126,16 @@ def init_schema(conn: sqlite3.Connection) -> None:
           projection TEXT NOT NULL,
           at TEXT NOT NULL
         );
+        -- 对读真源听法：单行 id=1，source 只允许 压力册/实测
+        CREATE TABLE IF NOT EXISTS verify_setting (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          source TEXT NOT NULL DEFAULT '压力册'
+        );
+        -- 压力册投影强写：每个节点最多一行；projection 非空时 refresh_verify 用它替代自动文案
+        CREATE TABLE IF NOT EXISTS projection_override (
+          node_id INTEGER PRIMARY KEY,
+          projection TEXT NOT NULL,
+          at TEXT NOT NULL
+        );
         """
     )
